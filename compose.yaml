@@ -1,0 +1,19 @@
+services:
+  solver-failover:
+    image: solver-failover:latest
+    container_name: solver-failover
+    restart: unless-stopped
+    ports:
+      - "8192:8192"
+    environment:
+      PRIMARY_URL: "http://192.168.5.12:8191/v1"
+      SECONDARY_URL: "http://192.168.5.13:8191/v1"
+      BACKEND_TIMEOUT: "50"
+      FALLBACK_TIMEOUT: "120"
+      RESPONSE_GRACE: "5"
+    networks:
+      - wahana-network
+
+networks:
+  wahana-network:
+    external: true
