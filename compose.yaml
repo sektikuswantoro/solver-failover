@@ -1,6 +1,6 @@
 services:
   solver-failover:
-    image: solver-failover:latest
+    image: ghcr.io/sektikuswantoro/solver-failover:latest
     container_name: solver-failover
     restart: unless-stopped
     ports:
