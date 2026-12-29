@@ -107,9 +107,6 @@ class FailoverHandler(BaseHTTPRequestHandler):
         if primary["success"]:
             self.send_backend_response(primary)
             return
-        if not primary["retryable"]:
-            self.send_backend_response(primary)
-            return
 
         log.warning(
             "primary failed host=%s status=%s reason=%s; trying secondary",
