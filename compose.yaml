@@ -4,12 +4,14 @@ services:
     container_name: solver-failover
     restart: unless-stopped
     ports:
-      - "8192:8192"
+      - "8191:8191"
     environment:
+      TZ: "Asia/Jakarta"
+      PORT: "8191"
       PRIMARY_URL: "http://192.168.5.12:8191/v1"
       SECONDARY_URL: "http://192.168.5.13:8191/v1"
-      BACKEND_TIMEOUT: "50"
-      FALLBACK_TIMEOUT: "120"
+      BACKEND_TIMEOUT: "90"
+      FALLBACK_TIMEOUT: "90"
       RESPONSE_GRACE: "5"
     networks:
       - wahana-network
