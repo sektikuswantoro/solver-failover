@@ -1,64 +1,84 @@
+import os
+import sys
 import json
 import logging
-import os
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
-
+from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
-
-PRIMARY_URL = os.getenv("PRIMARY_URL", "http://192.168.5.12:8191/v1")
-SECONDARY_URL = os.getenv("SECONDARY_URL", "http://192.168.5.13:8191/v1")
-PORT = int(os.getenv("PORT", "8192"))
-BACKEND_TIMEOUT = float(os.getenv("BACKEND_TIMEOUT", "80"))
-FALLBACK_TIMEOUT = float(os.getenv("FALLBACK_TIMEOUT", str(BACKEND_TIMEOUT)))
-RESPONSE_GRACE = float(os.getenv("RESPONSE_GRACE", "5"))
-MAX_BODY = int(os.getenv("MAX_BODY", str(2 * 1024 * 1024)))
-
-HOP_BY_HOP_HEADERS = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
-}
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(message)s",
 )
-log = logging.getLogger("solver-failover")
+log = logging.getLogger("failover")
 
+PRIMARY_URL = os.getenv("PRIMARY_URL")
+if not PRIMARY_URL:
+    raise ValueError("PRIMARY_URL environment variable is required")
 
-def timeout_for(payload, configured):
-    """Use wrapper's bounded backend budget; caller maxTimeout may be too low.
+SECONDARY_URL = os.getenv("SECONDARY_URL")
+if not SECONDARY_URL:
+    raise ValueError("SECONDARY_URL environment variable is required")
 
-    Prowlarr can send maxTimeout=60000 even when its proxy request timeout is
-    larger. Byparr may need more than 60 seconds to clear a challenge, so the
-    wrapper owns the per-backend budget and keeps the two attempts within the
-    configured Prowlarr request timeout.
-    """
-    return configured
+PORT_STR = os.getenv("PORT")
+if not PORT_STR:
+    raise ValueError("PORT environment variable is required")
+try:
+    PORT = int(PORT_STR)
+except ValueError:
+    raise ValueError(f"Invalid PORT environment variable: {PORT_STR}")
 
+BACKEND_TIMEOUT_STR = os.getenv("BACKEND_TIMEOUT")
+if BACKEND_TIMEOUT_STR:
+    try:
+        BACKEND_TIMEOUT = float(BACKEND_TIMEOUT_STR)
+    except ValueError:
+        raise ValueError(f"Invalid BACKEND_TIMEOUT environment variable: {BACKEND_TIMEOUT_STR}")
+else:
+    BACKEND_TIMEOUT = 90.0
+
+FALLBACK_TIMEOUT = float(os.getenv("FALLBACK_TIMEOUT", str(BACKEND_TIMEOUT)))
+RESPONSE_GRACE = float(os.getenv("RESPONSE_GRACE", "5"))
+MAX_BODY = int(os.getenv("MAX_BODY", str(2 * 1024 * 1024)))
+
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
 
 def target_host(payload):
-    try:
-        return urlsplit(str(payload.get("url", ""))).netloc or "unknown"
-    except Exception:
-        return "unknown"
+    url = payload.get("url")
+    if isinstance(url, str):
+        from urllib.parse import urlparse
+        return urlparse(url).hostname or url
+    return "unknown"
+
+def timeout_for(payload, default_seconds):
+    max_timeout_ms = payload.get("maxTimeout")
+    if isinstance(max_timeout_ms, (int, float)) and max_timeout_ms > 0:
+        requested = float(max_timeout_ms) / 1000.0
+        return max(requested + RESPONSE_GRACE, default_seconds)
+    return default_seconds
 
 
 class FailoverHandler(BaseHTTPRequestHandler):
-    server_version = "SolverFailover/3"
-
     def do_GET(self):
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path not in ("/", "/health"):
-            self.send_json(404, {"status": "error", "message": "Not found"})
+        path = self.path.split("?", 1)[0]
+        if path == "/health" or path == "/":
+            self.send_json(200, {
+                "status": "ok",
+                "message": "Solver Failover Proxy Ready",
+                "primary": PRIMARY_URL,
+                "secondary": SECONDARY_URL,
+            })
             return
-        self.send_json(200, {
-            "status": "ok",
-            "message": "Solver Failover Proxy Ready",
-            "primary": PRIMARY_URL,
-            "secondary": SECONDARY_URL,
-        })
+        self.send_json(404, {"status": "error", "message": "Not found"})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
@@ -117,10 +137,6 @@ class FailoverHandler(BaseHTTPRequestHandler):
             "secondary", SECONDARY_URL, body, forwarded_headers, secondary_timeout
         )
 
-        # Byparr can intermittently fail its browser navigation with a
-        # certificate-domain error even though the container's curl path has
-        # valid DNS/TLS. Retry once within the same bounded fallback budget.
-        # Do not disable certificate validation.
         secondary_body = secondary.get("content", b"")
         transient_tls = (
             secondary.get("status") == 502
@@ -159,28 +175,13 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 write=min(10.0, timeout_seconds),
                 pool=min(10.0, timeout_seconds),
             )
-            # Prowlarr commonly sends maxTimeout=60000 even when its proxy
-            # request budget is larger. Raise backend maxTimeout to this
-            # attempt's bounded budget, otherwise Byparr stops at 60 seconds
-            # before the wrapper's timeout can help.
-            request_body = body
-            try:
-                backend_payload = json.loads(body)
-                if isinstance(backend_payload, dict):
-                    backend_payload = dict(backend_payload)
-                    backend_payload["maxTimeout"] = max(1000, int(timeout_seconds * 1000))
-                    request_body = json.dumps(
-                        backend_payload, separators=(",", ":")
-                    ).encode()
-            except (TypeError, ValueError):
-                pass
-            with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-                response = client.post(target_url, content=request_body, headers=headers)
+            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+                response = client.post(target_url, content=body, headers=headers)
             elapsed = time.monotonic() - started
             content = response.content
             try:
-                data = response.json()
-            except ValueError:
+                data = json.loads(content)
+            except Exception:
                 data = None
 
             solver_error = not isinstance(data, dict) or data.get("status") == "error"
@@ -251,6 +252,9 @@ class FailoverHandler(BaseHTTPRequestHandler):
         ).encode()
         self.send_response(status)
         self.send_header("Content-Type", result["content_type"])
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "origin")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         try:
@@ -262,6 +266,9 @@ class FailoverHandler(BaseHTTPRequestHandler):
         content = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "origin")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         try:
@@ -273,15 +280,10 @@ class FailoverHandler(BaseHTTPRequestHandler):
         log.info("client=%s %s", self.client_address[0], format_string % args)
 
 
-class ThreadedHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-
 if __name__ == "__main__":
     log.info(
-        "starting port=%s primary=%s secondary=%s backend_timeout=%.1fs fallback_timeout=%.1fs response_grace=%.1fs",
+        "starting port=%d primary=%s secondary=%s backend_timeout=%.1fs fallback_timeout=%.1fs response_grace=%.1fs",
         PORT, PRIMARY_URL, SECONDARY_URL, BACKEND_TIMEOUT, FALLBACK_TIMEOUT, RESPONSE_GRACE,
     )
-    server = ThreadedHTTPServer(("0.0.0.0", PORT), FailoverHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), FailoverHandler)
     server.serve_forever()
