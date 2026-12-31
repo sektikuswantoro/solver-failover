@@ -104,6 +104,9 @@ def prepare_backend_request(payload, incoming_headers, cap_seconds):
     outgoing_headers["Content-Type"] = "application/json"
     return body, outgoing_headers
 
+def is_successful_response(status_code, data):
+    return status_code == 200 and isinstance(data, dict) and data.get("status") == "ok"
+
 
 class FailoverHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -213,9 +216,9 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 pool=min(10.0, timeout_seconds),
             )
             payload = json.loads(body)
-            outgoing_body = backend_body(payload, timeout_seconds)
+            outgoing_body, outgoing_headers = prepare_backend_request(payload, headers, timeout_seconds)
             with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-                response = client.post(target_url, content=outgoing_body, headers=headers)
+                response = client.post(target_url, content=outgoing_body, headers=outgoing_headers)
             elapsed = time.monotonic() - started
             content = response.content
             try:
@@ -224,29 +227,25 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 data = None
 
             solver_error = not isinstance(data, dict) or data.get("status") == "error"
-            solution = data.get("solution") if isinstance(data, dict) else None
-            cookies = solution.get("cookies") if isinstance(solution, dict) else None
-            has_cookies = isinstance(cookies, (list, dict)) and len(cookies) > 0
-            empty_cookies = not has_cookies
-            success = (
-                response.status_code == 200
-                and isinstance(data, dict)
-                and data.get("status") == "ok"
-                and not empty_cookies
-            )
+            success = is_successful_response(response.status_code, data)
             retryable = (
                 response.status_code in (408, 429)
                 or response.status_code >= 500
                 or solver_error
-                or empty_cookies
             )
             if solver_error:
                 reason = "solver_error"
-            elif empty_cookies:
-                reason = "empty_cookies"
             else:
                 reason = f"http_{response.status_code}"
-            cookie_count = len(cookies) if isinstance(cookies, (list, dict)) else 0
+            
+            cookie_count = 0
+            if isinstance(data, dict):
+                solution = data.get("solution")
+                if isinstance(solution, dict):
+                    cookies = solution.get("cookies")
+                    if isinstance(cookies, (list, dict)):
+                        cookie_count = len(cookies)
+
             log.info(
                 "host=%s backend=%s status=%s success=%s retryable=%s cookies=%s duration=%.1fs",
                 host, name, response.status_code, success, retryable, cookie_count, elapsed,
