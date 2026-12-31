@@ -3,6 +3,8 @@ import sys
 import json
 import logging
 import time
+from collections import OrderedDict
+from threading import RLock
 from http.server import HTTPServer, BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 
@@ -40,6 +42,7 @@ else:
 FALLBACK_TIMEOUT = float(os.getenv("FALLBACK_TIMEOUT", str(BACKEND_TIMEOUT)))
 RESPONSE_GRACE = float(os.getenv("RESPONSE_GRACE", "5"))
 MAX_BODY = int(os.getenv("MAX_BODY", str(2 * 1024 * 1024)))
+MAX_HOST_CACHE = int(os.getenv("MAX_HOST_CACHE", "100"))
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -52,6 +55,25 @@ HOP_BY_HOP_HEADERS = {
     "upgrade",
 }
 
+# Per-host backend preference cache, fixed size to bound memory.
+host_backend_pref = OrderedDict()  # host -> "primary" | "secondary"
+cache_lock = RLock()
+
+def backend_order(host):
+    with cache_lock:
+        pref = host_backend_pref.get(host, "primary")
+    if pref == "secondary":
+        return ("secondary", "primary")
+    return ("primary", "secondary")
+
+def remember_backend(host, backend):
+    with cache_lock:
+        if host in host_backend_pref:
+            del host_backend_pref[host]
+        host_backend_pref[host] = backend
+        if len(host_backend_pref) > MAX_HOST_CACHE:
+            host_backend_pref.popitem(last=False)
+
 def target_host(payload):
     url = payload.get("url")
     if isinstance(url, str):
@@ -63,8 +85,24 @@ def timeout_for(payload, default_seconds):
     max_timeout_ms = payload.get("maxTimeout")
     if isinstance(max_timeout_ms, (int, float)) and max_timeout_ms > 0:
         requested = float(max_timeout_ms) / 1000.0
-        return max(requested + RESPONSE_GRACE, default_seconds)
+        return min(requested + RESPONSE_GRACE, default_seconds)
     return default_seconds
+
+def backend_body(payload, cap_seconds):
+    payload = dict(payload)
+    max_timeout_ms = payload.get("maxTimeout")
+    if isinstance(max_timeout_ms, (int, float)) and max_timeout_ms > 0:
+        payload["maxTimeout"] = int(min(max_timeout_ms / 1000.0, cap_seconds) * 1000)
+    return json.dumps(payload, separators=(",", ":")).encode()
+
+def prepare_backend_request(payload, incoming_headers, cap_seconds):
+    body = backend_body(payload, cap_seconds)
+    outgoing_headers = {
+        key: value for key, value in incoming_headers.items()
+        if key.lower() not in HOP_BY_HOP_HEADERS and key.lower() != "content-length"
+    }
+    outgoing_headers["Content-Type"] = "application/json"
+    return body, outgoing_headers
 
 
 class FailoverHandler(BaseHTTPRequestHandler):
@@ -110,63 +148,62 @@ class FailoverHandler(BaseHTTPRequestHandler):
 
         forwarded_headers = {
             key: value for key, value in self.headers.items()
-            if key.lower() not in HOP_BY_HOP_HEADERS
+            if key.lower() not in HOP_BY_HOP_HEADERS and key.lower() != "content-length"
         }
         forwarded_headers["Content-Type"] = "application/json"
         host = target_host(payload)
-        primary_timeout = timeout_for(payload, BACKEND_TIMEOUT)
-        secondary_timeout = timeout_for(payload, FALLBACK_TIMEOUT)
+        
+        first_backend, second_backend = backend_order(host)
+        
+        first_url = PRIMARY_URL if first_backend == "primary" else SECONDARY_URL
+        first_timeout = timeout_for(payload, BACKEND_TIMEOUT if first_backend == "primary" else FALLBACK_TIMEOUT)
+
+        second_url = PRIMARY_URL if second_backend == "primary" else SECONDARY_URL
+        second_timeout = timeout_for(payload, BACKEND_TIMEOUT if second_backend == "primary" else FALLBACK_TIMEOUT)
+
         log.info(
-            "request host=%s primary_timeout=%.1fs secondary_timeout=%.1fs",
-            host, primary_timeout, secondary_timeout,
+            "request host=%s first_backend=%s(timeout=%.1fs) second_backend=%s(timeout=%.1fs)",
+            host, first_backend, first_timeout, second_backend, second_timeout,
         )
 
-        primary = self.forward_request(
-            "primary", PRIMARY_URL, body, forwarded_headers, primary_timeout
-        )
-        if primary["success"]:
-            self.send_backend_response(primary)
+        first = self.forward_request(host, first_backend, first_url, body, forwarded_headers, first_timeout)
+        if first["success"]:
+            remember_backend(host, first_backend)
+            log.info(
+                "host=%s chosen=%s success=True duration=%.1fs (preferred updated)",
+                host, first_backend, first.get("duration", 0),
+            )
+            self.send_backend_response(first)
             return
 
         log.warning(
-            "primary failed host=%s status=%s reason=%s; trying secondary",
-            host, primary["status"], primary["reason"],
+            "host=%s first=%s failed reason=%s duration=%.1fs; trying second=%s",
+            host, first_backend, first["reason"], first.get("duration", 0), second_backend,
         )
-        fallback_started = time.monotonic()
-        secondary = self.forward_request(
-            "secondary", SECONDARY_URL, body, forwarded_headers, secondary_timeout
-        )
+        second = self.forward_request(host, second_backend, second_url, body, forwarded_headers, second_timeout)
 
-        secondary_body = secondary.get("content", b"")
-        transient_tls = (
-            secondary.get("status") == 502
-            and b"SSL_ERROR_BAD_CERT_DOMAIN" in secondary_body
-        )
-        if transient_tls:
-            elapsed = time.monotonic() - fallback_started
-            remaining = secondary_timeout - elapsed
-            if remaining >= 10:
-                log.warning(
-                    "secondary transient TLS failure host=%s; retrying with %.1fs remaining",
-                    host, remaining,
-                )
-                secondary = self.forward_request(
-                    "secondary-retry", SECONDARY_URL, body,
-                    forwarded_headers, remaining
-                )
-
-        if secondary["status"] is not None:
-            self.send_backend_response(secondary)
+        if second["success"]:
+            remember_backend(host, second_backend)
+            log.info(
+                "host=%s chosen=%s success=True duration=%.1fs (preferred updated, after first failed)",
+                host, second_backend, second.get("duration", 0),
+            )
+            self.send_backend_response(second)
             return
 
+        log.error(
+            "host=%s both failed first=%s(%s duration=%.1fs) second=%s(%s duration=%.1fs)",
+            host, first_backend, first["reason"], first.get("duration", 0),
+            second_backend, second["reason"], second.get("duration", 0),
+        )
         self.send_json(504, {
             "status": "error",
             "message": "Both solver backends timed out or failed",
-            "primary_error": primary["reason"],
-            "secondary_error": secondary["reason"],
+            "primary_error": first["reason"] if first_backend == "primary" else second["reason"],
+            "secondary_error": second["reason"] if second_backend == "secondary" else first["reason"],
         })
 
-    def forward_request(self, name, target_url, body, headers, timeout_seconds):
+    def forward_request(self, host, name, target_url, body, headers, timeout_seconds):
         started = time.monotonic()
         try:
             timeout = httpx.Timeout(
@@ -175,8 +212,10 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 write=min(10.0, timeout_seconds),
                 pool=min(10.0, timeout_seconds),
             )
+            payload = json.loads(body)
+            outgoing_body = backend_body(payload, timeout_seconds)
             with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-                response = client.post(target_url, content=body, headers=headers)
+                response = client.post(target_url, content=outgoing_body, headers=headers)
             elapsed = time.monotonic() - started
             content = response.content
             try:
@@ -209,8 +248,8 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 reason = f"http_{response.status_code}"
             cookie_count = len(cookies) if isinstance(cookies, (list, dict)) else 0
             log.info(
-                "%s result status=%s success=%s retryable=%s cookies=%s elapsed=%.1fs",
-                name, response.status_code, success, retryable, cookie_count, elapsed,
+                "host=%s backend=%s status=%s success=%s retryable=%s cookies=%s duration=%.1fs",
+                host, name, response.status_code, success, retryable, cookie_count, elapsed,
             )
             return {
                 "status": response.status_code,
@@ -219,30 +258,34 @@ class FailoverHandler(BaseHTTPRequestHandler):
                 "success": success,
                 "retryable": retryable,
                 "reason": reason,
+                "duration": elapsed,
             }
         except httpx.TimeoutException as exc:
             elapsed = time.monotonic() - started
             reason = f"timeout: {type(exc).__name__}"
-            log.warning("%s result timeout elapsed=%.1fs", name, elapsed)
+            log.warning("host=%s backend=%s timeout duration=%.1fs", host, name, elapsed)
             return {
                 "status": None, "content": b"", "content_type": "application/json",
                 "success": False, "retryable": True, "reason": reason,
+                "duration": elapsed,
             }
         except httpx.HTTPError as exc:
             elapsed = time.monotonic() - started
             reason = f"transport: {type(exc).__name__}"
-            log.warning("%s result transport_error=%s elapsed=%.1fs", name, type(exc).__name__, elapsed)
+            log.warning("host=%s backend=%s transport_error=%s duration=%.1fs", host, name, type(exc).__name__, elapsed)
             return {
                 "status": None, "content": b"", "content_type": "application/json",
                 "success": False, "retryable": True, "reason": reason,
+                "duration": elapsed,
             }
         except Exception as exc:
             elapsed = time.monotonic() - started
             reason = f"unexpected: {type(exc).__name__}"
-            log.exception("%s result unexpected_error elapsed=%.1fs", name, elapsed)
+            log.exception("host=%s backend=%s unexpected_error duration=%.1fs", host, name, elapsed)
             return {
                 "status": None, "content": b"", "content_type": "application/json",
                 "success": False, "retryable": True, "reason": reason,
+                "duration": elapsed,
             }
 
     def send_backend_response(self, result):
@@ -282,8 +325,8 @@ class FailoverHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     log.info(
-        "starting port=%d primary=%s secondary=%s backend_timeout=%.1fs fallback_timeout=%.1fs response_grace=%.1fs",
-        PORT, PRIMARY_URL, SECONDARY_URL, BACKEND_TIMEOUT, FALLBACK_TIMEOUT, RESPONSE_GRACE,
+        "starting port=%d primary=%s secondary=%s backend_timeout=%.1fs fallback_timeout=%.1fs response_grace=%.1fs max_host_cache=%d",
+        PORT, PRIMARY_URL, SECONDARY_URL, BACKEND_TIMEOUT, FALLBACK_TIMEOUT, RESPONSE_GRACE, MAX_HOST_CACHE,
     )
     server = ThreadingHTTPServer(("0.0.0.0", PORT), FailoverHandler)
     server.serve_forever()
